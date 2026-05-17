@@ -1,0 +1,151 @@
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:6
+    container_name: genoseq-mongodb
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: genoseq
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - genoseq-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: genoseq-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - genoseq-network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio
+    container_name: genoseq-minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    networks:
+      - genoseq-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ingest-service:
+    build:
+      context: ../ingest-service
+      dockerfile: ../deploy/Dockerfile.ingest
+    container_name: genoseq-ingest
+    ports:
+      - "50051:50051"
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB=genoseq
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - RABBITMQ_QUEUE=analysis_tasks
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin
+      - MINIO_BUCKET=sequencing-data
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - genoseq-network
+
+  analysis-service:
+    build:
+      context: ../analysis-service
+      dockerfile: ../deploy/Dockerfile.analysis
+    container_name: genoseq-analysis
+    ports:
+      - "50052:50052"
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB=genoseq
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - RABBITMQ_QUEUE=analysis_tasks
+      - WORKER_COUNT=4
+      - MINIO_ENDPOINT=http://minio:9000
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin
+      - MINIO_BUCKET=sequencing-data
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - genoseq-network
+
+  api-gateway:
+    build:
+      context: ../api-gateway
+      dockerfile: ../deploy/Dockerfile.gateway
+    container_name: genoseq-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      - INGEST_SERVICE_ADDR=ingest-service:50051
+      - ANALYSIS_SERVICE_ADDR=analysis-service:50052
+      - PORT=8080
+    depends_on:
+      - ingest-service
+      - analysis-service
+    networks:
+      - genoseq-network
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: ../deploy/Dockerfile.frontend
+    container_name: genoseq-frontend
+    ports:
+      - "3000:80"
+    environment:
+      - REACT_APP_API_URL=http://localhost:8080/api
+    depends_on:
+      - api-gateway
+    networks:
+      - genoseq-network
+
+volumes:
+  mongodb_data:
+  rabbitmq_data:
+  minio_data:
+
+networks:
+  genoseq-network:
+    driver: bridge
